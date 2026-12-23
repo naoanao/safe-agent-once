@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "safe-agent-once"
+version = "0.1.0"
+description = "Stop your AI agent from sending the same email twice: a one-file, stdlib-only @once idempotency guard for tool calls."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+authors = [{ name = "Nao" }]
+keywords = ["ai-agent", "idempotency", "llm", "tool-calling", "guardrails", "langgraph", "crewai", "mcp"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+  "Topic :: Software Development :: Libraries",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://growl-ai.com/guides/ai-agent-sent-email-twice"
+Repository = "https://github.com/naoanao/safe-agent-once"
+"Full pack" = "https://growl-ai.com/store/en#card-safe-agent"
+
+[tool.hatch.build.targets.wheel]
+py-modules = ["safe_agent_once"]
+
+[tool.hatch.build.targets.sdist]
+include = ["safe_agent_once.py", "README.md", "LICENSE", "tests/", "demo.py"]

@@ -1,0 +1,113 @@
+import threading
+
+import pytest
+
+from safe_agent_once import AlreadyDone, OnceStore, once
+
+
+@pytest.fixture
+def store(tmp_path):
+    return OnceStore(tmp_path / "once.db")
+
+
+def test_second_call_is_skipped_and_gets_first_result(store):
+    sent = []
+
+    @once(key=lambda to, subject: f"email:{to}:{subject}", store=store)
+    def send(to, subject):
+        sent.append((to, subject))
+        return "msg-001"
+
+    assert send("a@example.com", "Invoice #42") == "msg-001"
+    second = send("a@example.com", "Invoice #42")
+    assert isinstance(second, AlreadyDone)
+    assert second.previous_result == "msg-001"
+    assert not second
+    assert sent == [("a@example.com", "Invoice #42")]
+
+
+def test_different_key_runs(store):
+    calls = []
+
+    @once(key=lambda n: f"job:{n}", store=store)
+    def job(n):
+        calls.append(n)
+
+    job(1)
+    job(2)
+    assert calls == [1, 2]
+
+
+def test_failure_releases_key_so_retry_runs(store):
+    attempts = []
+
+    @once(key=lambda: "flaky", store=store)
+    def flaky():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("smtp timeout")
+        return "ok"
+
+    with pytest.raises(RuntimeError):
+        flaky()
+    assert flaky() == "ok"
+    assert isinstance(flaky(), AlreadyDone)
+    assert len(attempts) == 2
+
+
+def test_twenty_threads_only_one_runs(store):
+    ran = []
+    lock = threading.Lock()
+
+    @once(key=lambda: "race", store=store)
+    def act():
+        with lock:
+            ran.append(1)
+        return "done"
+
+    threads = [threading.Thread(target=act) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(ran) == 1
+
+
+def test_ttl_expiry_allows_run_again(store, monkeypatch):
+    import safe_agent_once as m
+
+    now = [1000.0]
+    monkeypatch.setattr(m.time, "time", lambda: now[0])
+    calls = []
+
+    @once(key=lambda: "daily", ttl_sec=60, store=store)
+    def daily():
+        calls.append(1)
+
+    daily()
+    daily()
+    now[0] += 61
+    daily()
+    assert len(calls) == 2
+
+
+def test_empty_key_rejected(store):
+    with pytest.raises(ValueError):
+        store.claim("")
+
+
+def test_survives_new_store_object_same_file(tmp_path):
+    path = tmp_path / "shared.db"
+    calls = []
+
+    @once(key=lambda: "k", store=OnceStore(path))
+    def first():
+        calls.append(1)
+
+    @once(key=lambda: "k", store=OnceStore(path))
+    def second_process_like():
+        calls.append(2)
+
+    first()
+    assert isinstance(second_process_like(), AlreadyDone)
+    assert calls == [1]
