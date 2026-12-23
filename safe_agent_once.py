@@ -33,6 +33,7 @@ https://growl-ai.com/store/en#card-safe-agent
 from __future__ import annotations
 
 import functools
+import inspect
 import os
 import sqlite3
 import time
@@ -41,7 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Tuple, Union
 
 __all__ = ["OnceStore", "once", "AlreadyDone"]
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 DEFAULT_DB_ENV = "SAFE_AGENT_ONCE_DB"
 DEFAULT_DB_PATH = "safe_agent_once.db"
@@ -148,9 +149,29 @@ def once(
 
     Pick the key from what the side effect is *about* (recipient + subject,
     date + amount + vendor), not from a request id: a retry gets a new request id.
+    Works on plain functions and on ``async def`` functions.
     """
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        if inspect.iscoroutinefunction(fn):
+
+            @functools.wraps(fn)
+            async def async_wrapper(*args, **kwargs):
+                s = store or _get_default_store()
+                k = key(*args, **kwargs)
+                ok, previous = s.claim(k, ttl_sec=ttl_sec)
+                if not ok:
+                    return AlreadyDone(k, previous)
+                try:
+                    result = await fn(*args, **kwargs)
+                except BaseException:
+                    s.release(k)
+                    raise
+                s.record_result(k, None if result is None else str(result))
+                return result
+
+            return async_wrapper
+
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             s = store or _get_default_store()

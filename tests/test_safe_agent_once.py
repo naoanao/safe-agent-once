@@ -1,3 +1,4 @@
+import asyncio
 import threading
 
 import pytest
@@ -24,6 +25,20 @@ def test_second_call_is_skipped_and_gets_first_result(store):
     assert second.previous_result == "msg-001"
     assert not second
     assert sent == [("a@example.com", "Invoice #42")]
+
+    @once(key=lambda to: f"async-email:{to}", store=store)
+    async def send_async(to):
+        await asyncio.sleep(0)
+        sent.append(to)
+        return "msg-002"
+
+    async def both():
+        return await send_async("b@example.com"), await send_async("b@example.com")
+
+    first, second = asyncio.run(both())
+    assert first == "msg-002"
+    assert isinstance(second, AlreadyDone) and second.previous_result == "msg-002"
+    assert sent.count("b@example.com") == 1
 
 
 def test_different_key_runs(store):
@@ -53,6 +68,17 @@ def test_failure_releases_key_so_retry_runs(store):
     assert flaky() == "ok"
     assert isinstance(flaky(), AlreadyDone)
     assert len(attempts) == 2
+
+    @once(key=lambda: "flaky-async", store=store)
+    async def flaky_async():
+        attempts.append(1)
+        if len(attempts) == 3:
+            raise RuntimeError("smtp timeout")
+        return "ok"
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(flaky_async())
+    assert asyncio.run(flaky_async()) == "ok"
 
 
 def test_twenty_threads_only_one_runs(store):

@@ -4,7 +4,7 @@
 
 One file, standard library only (`sqlite3`), Python 3.9+, MIT.
 Add one decorator to any side-effecting tool: the second call with the same key
-is skipped and gets the first call's result back.
+is skipped and gets the first call's result back. Works on `def` and `async def`.
 
 ```python
 from safe_agent_once import once, AlreadyDone
@@ -48,14 +48,32 @@ Choose the key from **what the side effect is about**, not from a request id
 
 ## Install
 
-Copy `safe_agent_once.py` into your project (it has no dependencies), or:
-
 ```bash
 pip install safe-agent-once
 ```
 
+or copy `safe_agent_once.py` into your project (it has no dependencies).
+
 Storage defaults to `./safe_agent_once.db`. Set `SAFE_AGENT_ONCE_DB` or pass
 `store=OnceStore("path/to.db")`.
+
+## With LangChain, LangGraph or an MCP server
+
+Keep `@once` on the function that acts, and let the tool turn a duplicate into a
+sentence the model can read:
+
+```python
+@tool
+def send_email(to: str, subject: str, body: str) -> str:
+    """Send an email to a customer."""
+    r = deliver(to, subject, body)          # deliver() has @once on it
+    if isinstance(r, AlreadyDone):
+        return f"Already sent, not sent again. First result: {r.previous_result}"
+    return r
+```
+
+Runnable versions: [`examples/langchain_tool.py`](https://github.com/naoanao/safe-agent-once/blob/main/examples/langchain_tool.py),
+[`examples/mcp_server.py`](https://github.com/naoanao/safe-agent-once/blob/main/examples/mcp_server.py).
 
 ## Tests
 
@@ -67,6 +85,8 @@ python -m pytest tests -q     # 7 passed
 ## Honest limits
 
 - SQLite is for one machine. For several machines, put the same table in Postgres.
+- If the email went out but your call still raised (a timeout after delivery), the key is
+  released and a retry sends it again. Only an idempotency key on the other API closes that gap.
 - It protects **your** side. If the other API accepts idempotency keys, pass the same key there too.
 - It answers "don't run twice". It does not answer "should this run at all?" or
   "it crashed halfway, did it run?".
