@@ -22,7 +22,7 @@ if isinstance(r, AlreadyDone):
 ```text
 $ python demo.py
 1st call -> sent msg-001
-2nd call -> AlreadyDone(key='email:client@example.com:Invoice #42', previous_result='sent msg-001')
+2nd call -> AlreadyDone(key='email:client@example.com:Invoice #42', previous_result='sent msg-001', pending=False)
 emails actually sent: 1
 ```
 
@@ -39,6 +39,7 @@ claimed exactly once **before** acting does.
 |---|---|
 | First call with a key | Claims the key (SQLite `UNIQUE` insert, no read-then-write race), runs, stores the result |
 | Same key again within `ttl_sec` | Not run. Returns `AlreadyDone(key, previous_result)` (falsy) |
+| Same key while the first call has not finished (or its process died) | Not run. Returns `AlreadyDone` with `pending=True`: do not report it as done |
 | The function raised | Key is released, so a retry can run |
 | 20 threads at once | Exactly one runs (tested) |
 
@@ -68,6 +69,8 @@ def send_email(to: str, subject: str, body: str) -> str:
     """Send an email to a customer."""
     r = deliver(to, subject, body)          # deliver() has @once on it
     if isinstance(r, AlreadyDone):
+        if r.pending:
+            return "The first call has not finished. Do not report this as sent."
         return f"Already sent, not sent again. First result: {r.previous_result}"
     return r
 ```
@@ -86,7 +89,21 @@ python -m pytest tests -q     # 7 passed
 
 - SQLite is for one machine. For several machines, put the same table in Postgres.
 - If the email went out but your call still raised (a timeout after delivery), the key is
-  released and a retry sends it again. Only an idempotency key on the other API closes that gap.
+  released and a retry sends it again. Treat a timeout as unknown, not failed, inside the
+  guarded function:
+
+  ```python
+  @once(key=lambda to, subject, body: f"email:{to}:{subject}", ttl_sec=3600)
+  def send_email(to, subject, body):
+      try:
+          return mailer.send(to, subject, body)
+      except TimeoutError:      # use your client's own (Python 3.9: socket.timeout)
+          return "UNKNOWN"      # keep the key; a person checks whether it was sent
+  ```
+
+  Set the timeout inside this function. If something outside cancels an `async def` call,
+  the key is still released. Only an idempotency key on the other API makes a retry safe
+  without a person.
 - It protects **your** side. If the other API accepts idempotency keys, pass the same key there too.
 - It answers "don't run twice". It does not answer "should this run at all?" or
   "it crashed halfway, did it run?".
@@ -100,7 +117,7 @@ parts that need more than one decorator:
 |---|---|---|
 | Stop duplicate runs (`@once`) | Yes | Yes |
 | Human approval before a risky action (signed, expiring Approve/Reject links in Slack or Discord) | – | Yes |
-| Intent outbox: two workers never take the same job, crashed jobs come back, retries stop after `max_retries` | – | Yes |
+| Intent outbox: two workers never take the same job, timed-out and crashed jobs stop for a person to check, other failures retry up to `max_retries` | – | Yes |
 | API-key audit: lists which keys in `.env` can spend money, delete or publish (values never read) | – | Yes |
 | Tests | 7 | 18 (incl. two-worker races, forged and expired links, end-to-end approval server) |
 | License | MIT | Commercial, one-time ($69 / ¥9,800) |

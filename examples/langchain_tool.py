@@ -25,6 +25,8 @@ def send_email(to: str, subject: str, body: str) -> str:
     """Send an email to a customer."""
     r = deliver(to, subject, body)
     if isinstance(r, AlreadyDone):
+        if r.pending:
+            return "The first call has not finished. Do not report this as sent."
         return f"Already sent, not sent again. First result: {r.previous_result}"
     return r
 

@@ -21,13 +21,14 @@ does.
 How it works
 - The first caller claims the key with a SQLite UNIQUE insert (no read-then-write race,
   safe across threads and processes on one machine).
-- Later callers get AlreadyDone with the first call's recorded result.
+- Later callers get AlreadyDone with the first call's recorded result, or with
+  ``pending=True`` while the first call has not finished.
 - If the function raises, the key is released so a retry can run.
   If it succeeds, the key is never released before ttl_sec.
 
 What this free version does NOT do (see the Safe AI Agent Pack):
-human approval before a risky action, an outbox with leases and crash recovery for
-"did it run or not?", an API-key audit, and the 18-test suite.
+human approval before a risky action, an outbox that stops timed-out and crashed jobs for a
+person to check, an API-key audit, and the 18-test suite.
 https://growl-ai.com/store/en#card-safe-agent
 """
 from __future__ import annotations
@@ -46,6 +47,8 @@ __version__ = "0.1.1"
 
 DEFAULT_DB_ENV = "SAFE_AGENT_ONCE_DB"
 DEFAULT_DB_PATH = "safe_agent_once.db"
+# Stored when the function finished but returned None. NULL means it has not finished.
+_NO_RESULT = b""
 
 
 class OnceStore:
@@ -78,6 +81,11 @@ class OnceStore:
 
     def claim(self, key: str, ttl_sec: int = 86400) -> Tuple[bool, Optional[str]]:
         """(True, None) if you got the key; (False, first_result) if someone already did."""
+        token, previous, _ = self._claim(key, ttl_sec)
+        return token is not None, previous
+
+    def _claim(self, key: str, ttl_sec: int) -> Tuple[Optional[float], Optional[str], bool]:
+        """(token, previous_result, still_pending). The token says which claim is yours."""
         if not key:
             raise ValueError("key must not be empty")
         now = time.time()
@@ -90,30 +98,31 @@ class OnceStore:
                     (key, now, now + max(1, int(ttl_sec))),
                 )
                 conn.commit()
-                return True, None
+                return now, None, False
             except sqlite3.IntegrityError:
                 row = conn.execute("SELECT result FROM once_keys WHERE key = ?", (key,)).fetchone()
                 conn.commit()
-                return False, (row[0] if row else None)
+                stored = row[0] if row else None
+                return None, (None if stored == _NO_RESULT else stored), stored is None
         finally:
             conn.close()
 
-    def record_result(self, key: str, result: Optional[str]) -> None:
+    def record_result(self, key: str, result: Optional[str], token: Optional[float] = None) -> None:
         conn = self._connect()
         try:
             conn.execute(
-                "UPDATE once_keys SET result = ? WHERE key = ?",
-                (result[:2000] if isinstance(result, str) else None, key),
+                "UPDATE once_keys SET result = ? WHERE key = ? AND claimed_at = COALESCE(?, claimed_at)",
+                (result[:2000] if isinstance(result, str) else _NO_RESULT, key, token),
             )
             conn.commit()
         finally:
             conn.close()
 
-    def release(self, key: str) -> None:
+    def release(self, key: str, token: Optional[float] = None) -> None:
         """Give the key back. Only after the action FAILED, never after it succeeded."""
         conn = self._connect()
         try:
-            conn.execute("DELETE FROM once_keys WHERE key = ?", (key,))
+            conn.execute("DELETE FROM once_keys WHERE key = ? AND claimed_at = COALESCE(?, claimed_at)", (key, token))
             conn.commit()
         finally:
             conn.close()
@@ -125,6 +134,9 @@ class AlreadyDone:
 
     key: str
     previous_result: Optional[str]
+    # True: the first call has not finished. It is still running, or its process died.
+    # Do not report the action as done.
+    pending: bool = False
 
     def __bool__(self) -> bool:
         return False
@@ -159,15 +171,15 @@ def once(
             async def async_wrapper(*args, **kwargs):
                 s = store or _get_default_store()
                 k = key(*args, **kwargs)
-                ok, previous = s.claim(k, ttl_sec=ttl_sec)
-                if not ok:
-                    return AlreadyDone(k, previous)
+                token, previous, pending = s._claim(k, ttl_sec)
+                if token is None:
+                    return AlreadyDone(k, previous, pending)
                 try:
                     result = await fn(*args, **kwargs)
                 except BaseException:
-                    s.release(k)
+                    s.release(k, token)
                     raise
-                s.record_result(k, None if result is None else str(result))
+                s.record_result(k, None if result is None else str(result), token)
                 return result
 
             return async_wrapper
@@ -176,15 +188,15 @@ def once(
         def wrapper(*args, **kwargs):
             s = store or _get_default_store()
             k = key(*args, **kwargs)
-            ok, previous = s.claim(k, ttl_sec=ttl_sec)
-            if not ok:
-                return AlreadyDone(k, previous)
+            token, previous, pending = s._claim(k, ttl_sec)
+            if token is None:
+                return AlreadyDone(k, previous, pending)
             try:
                 result = fn(*args, **kwargs)
             except BaseException:
-                s.release(k)
+                s.release(k, token)
                 raise
-            s.record_result(k, None if result is None else str(result))
+            s.record_result(k, None if result is None else str(result), token)
             return result
 
         return wrapper

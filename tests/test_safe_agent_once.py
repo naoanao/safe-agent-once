@@ -80,6 +80,30 @@ def test_failure_releases_key_so_retry_runs(store):
         asyncio.run(flaky_async())
     assert asyncio.run(flaky_async()) == "ok"
 
+    # README "Honest limits": a timeout returned as UNKNOWN keeps the key, sync and async
+    arrived = []
+
+    @once(key=lambda: "slow", store=store)
+    def slow():
+        try:
+            arrived.append("sync")
+            raise TimeoutError
+        except TimeoutError:
+            return "UNKNOWN"
+
+    @once(key=lambda: "slow-async", store=store)
+    async def slow_async():
+        try:
+            arrived.append("async")
+            await asyncio.wait_for(asyncio.sleep(5), 0.01)
+        except asyncio.TimeoutError:
+            return "UNKNOWN"
+
+    assert slow() == "UNKNOWN" and slow().previous_result == "UNKNOWN"
+    assert asyncio.run(slow_async()) == "UNKNOWN"
+    assert asyncio.run(slow_async()).previous_result == "UNKNOWN"
+    assert arrived == ["sync", "async"]
+
 
 def test_twenty_threads_only_one_runs(store):
     ran = []
@@ -111,10 +135,29 @@ def test_ttl_expiry_allows_run_again(store, monkeypatch):
         calls.append(1)
 
     daily()
-    daily()
+    skipped = daily()
+    assert isinstance(skipped, AlreadyDone) and not skipped.pending  # finished, returned None
     now[0] += 61
     daily()
     assert len(calls) == 2
+
+    # a call that outlives its ttl cannot release or overwrite the claim that replaced it
+    runs = []
+
+    @once(key=lambda: "slow", ttl_sec=60, store=store)
+    def slow():
+        runs.append(1)
+        if len(runs) == 1:
+            during = slow()         # duplicate while the first call is still running
+            assert during.pending and during.previous_result is None
+            now[0] += 61
+            assert slow() == "second"
+            raise RuntimeError("the first call fails late")
+        return "second"
+
+    with pytest.raises(RuntimeError):
+        slow()
+    assert slow().previous_result == "second" and len(runs) == 2
 
 
 def test_empty_key_rejected(store):
